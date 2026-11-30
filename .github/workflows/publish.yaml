@@ -38,10 +38,12 @@ jobs:
             dockerfile: Dockerfile
           - service: appview
             upstream: bluesky-social/atproto
-            dockerfile: services/bsky/Dockerfile
+            dockerfile: Dockerfile
+            target: bsky
           - service: bsync
             upstream: bluesky-social/atproto
-            dockerfile: services/bsync/Dockerfile
+            dockerfile: Dockerfile
+            target: bsync
           - service: plc
             upstream: did-method-plc/did-method-plc
             dockerfile: packages/server/Dockerfile
@@ -111,6 +113,7 @@ jobs:
         with:
           context: upstream
           file: upstream/${{ matrix.dockerfile }}
+          target: ${{ matrix.target }}
           platforms: linux/amd64,linux/arm64
           pull: true
           push: true
