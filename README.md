@@ -17,8 +17,10 @@ All images use the prefix `ghcr.io/ashex/atproto-containers/`.
 | `bsync` | Stores and distributes AppView synchronization operations | bluesky-social/atproto |
 | `plc` | Hosts the PLC identity directory | did-method-plc/did-method-plc |
 | `dataplane` | Stores indexed records and supplies data to AppView | Built from the matching AppView image |
+| `pds` | Reference PDS image with entryway staged-incoming support | bluesky-social/atproto |
 
-PDS images are not built here. Use the official Bluesky PDS releases.
+The `pds` image is the one exception to the upstream-source builds: it patches
+an official Bluesky PDS release. See [PDS](#pds).
 
 ## Tags and retention
 
@@ -62,6 +64,26 @@ Rainbow is optional: Jetstream and the dataplane can connect directly to
 Relay. Use separate databases for PLC, Bsync, and indexed AppView data; they
 can share one PostgreSQL server. PostgreSQL and other infrastructure images
 should come from their official releases.
+
+### PDS
+
+The `pds` image is an official Bluesky PDS release image, pinned by digest in
+`images/pds/pds-release.json`, with exactly one change: a reviewed port of
+[bluesky-social/atproto#5831](https://github.com/bluesky-social/atproto/pull/5831)
+to `@atproto/pds` 0.6.0 that lets an entryway migrate an existing `did:plc` or
+`did:web` account by calling `com.atproto.server.createAccount` with its
+service JWT and no `plcOp`. The account is created deactivated and holds the
+KEM key the entryway reserved for that DID; `getRecommendedDidCredentials`
+reports it. Four compiled files of `@atproto/pds` are replaced; nothing else
+in the image changes. Configure the image as you would the official PDS
+release it is based on.
+
+Unlike the other images, `pds` is not rebuilt daily: the base image, the
+atproto revision, and the patch are all pinned under `images/pds/`, so it
+rebuilds only when those files change. Each build fetches the atproto tag at
+the pinned commit, requires the patched tree to equal the reviewed tree, and
+transpiles the unpatched sources first, refusing to publish unless they
+reproduce the release image's own compiled files byte for byte.
 
 ### PLC
 

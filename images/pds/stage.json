@@ -1,0 +1,44 @@
+{
+  "atprotoRevision": "fd0f815af7cbbd4db21301449e1036ae70e2c2ce",
+  "atprotoPdsVersion": "0.6.0",
+  "port": {
+    "repository": "https://github.com/Ashex/atproto",
+    "branch": "entryway/stage-incoming-pds-0.6.0",
+    "head": "647e03ed1e5cc0339c01d6797b620906742241af",
+    "tree": "4e8a2f57e5b7304db1b0ff0fd853dfbb8d41bcfc",
+    "upstreamPullRequest": "https://github.com/bluesky-social/atproto/pull/5831"
+  },
+  "patch": {
+    "file": "entryway-stage-incoming.patch",
+    "sha256": "373a253ee473cbd6a95f4d7c2dccc71130af2cc8eef9d16adbbca723673201ed",
+    "files": [
+      ".changeset/red-paths-smoke.md",
+      "packages/pds/src/api/com/atproto/identity/getRecommendedDidCredentials.ts",
+      "packages/pds/src/api/com/atproto/server/createAccount.ts",
+      "packages/pds/tests/entryway-migration.test.ts",
+      "packages/pds/tests/entryway-mock.ts"
+    ]
+  },
+  "sources": [
+    "src/api/com/atproto/identity/getRecommendedDidCredentials.ts",
+    "src/api/com/atproto/server/createAccount.ts"
+  ],
+  "overlay": [
+    {
+      "path": "dist/api/com/atproto/identity/getRecommendedDidCredentials.js",
+      "sha256": "f53ff84cc4afa1678ff703709be966ce579c9c751280c4c89bf317f7031173c8"
+    },
+    {
+      "path": "dist/api/com/atproto/identity/getRecommendedDidCredentials.js.map",
+      "sha256": "1cc8ee5fef0ed2fc9a73fe654a247b76acbffa0dbce9f5208b4fc14fd6531744"
+    },
+    {
+      "path": "dist/api/com/atproto/server/createAccount.js",
+      "sha256": "d4f28bfd3214de5add09f429650ced53bb01ddda76856a1c4dd447b022a4d8cd"
+    },
+    {
+      "path": "dist/api/com/atproto/server/createAccount.js.map",
+      "sha256": "4b7618d3d4bcf88c45007c4ca0198ef24468cbf7ee3a59ef75075368edb0be72"
+    }
+  ]
+}
