@@ -1,0 +1,10 @@
+{
+  "name": "entryway-pds-stage-tooling",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "dependencies": {
+    "@tsconfig/node22": "22.0.6",
+    "@typescript/typescript6": "6.0.2"
+  }
+}

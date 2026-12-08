@@ -1,0 +1,888 @@
+diff --git a/.changeset/red-paths-smoke.md b/.changeset/red-paths-smoke.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..e546ff13fdd3dcda6749acfaae73a93f17b9407f
+--- /dev/null
++++ b/.changeset/red-paths-smoke.md
+@@ -0,0 +1,5 @@
++---
++"@atproto/pds": patch
++---
++
++Allow an entryway to migrate an existing did:plc or did:web account into a PDS by calling `com.atproto.server.createAccount` with its service JWT and no `plcOp`. The account is created deactivated and holds the KEM key the entryway reserved under its DID (`com.atproto.server.reserveKemKey`), or a new one; `com.atproto.identity.getRecommendedDidCredentials` reports it. `com.atproto.identity.getRecommendedDidCredentials` no longer returns `rotationKeys` for non-PLC DIDs.
+diff --git a/packages/pds/src/api/com/atproto/identity/getRecommendedDidCredentials.ts b/packages/pds/src/api/com/atproto/identity/getRecommendedDidCredentials.ts
+index 65876c6a56c93b9e3a1ab21e70b09a5368520ee5..5eb700f6539334263681e5b7b52f0f93a108783d 100644
+--- a/packages/pds/src/api/com/atproto/identity/getRecommendedDidCredentials.ts
++++ b/packages/pds/src/api/com/atproto/identity/getRecommendedDidCredentials.ts
+@@ -1,3 +1,4 @@
++import { isDidPlc } from '@atproto/did'
+ import type { Server } from '@atproto/xrpc-server'
+ import type { AppContext } from '../../../../context.js'
+ import { com } from '../../../../lexicons/index.js'
+@@ -24,11 +25,15 @@ export default function (server: Server, ctx: AppContext) {
+         ? [`at://${account.handle}`]
+         : undefined
+ 
+-      const plcRotationKey =
+-        ctx.cfg.entryway?.plcRotationKey ?? ctx.plcRotationKey.did()
+-      const rotationKeys = [plcRotationKey]
+-      if (ctx.cfg.identity.recoveryDidKey) {
+-        rotationKeys.unshift(ctx.cfg.identity.recoveryDidKey)
++      // Rotation keys only apply to did:plc
++      let rotationKeys: string[] | undefined
++      if (isDidPlc(requester)) {
++        const plcRotationKey =
++          ctx.cfg.entryway?.plcRotationKey ?? ctx.plcRotationKey.did()
++        rotationKeys = [plcRotationKey]
++        if (ctx.cfg.identity.recoveryDidKey) {
++          rotationKeys.unshift(ctx.cfg.identity.recoveryDidKey)
++        }
+       }
+ 
+       const services = {
+diff --git a/packages/pds/src/api/com/atproto/server/createAccount.ts b/packages/pds/src/api/com/atproto/server/createAccount.ts
+index 2bc2001e36d98c85e6524427bd07c507e751d8b5..e3d1e000ab7701512bc97a27a3a6bb0a66ad357f 100644
+--- a/packages/pds/src/api/com/atproto/server/createAccount.ts
++++ b/packages/pds/src/api/com/atproto/server/createAccount.ts
+@@ -10,7 +10,7 @@ import {
+   parseDidKey,
+ } from '@atproto/crypto'
+ import { type AtprotoData, ensureAtpDocument } from '@atproto/identity'
+-import type { DidString } from '@atproto/syntax'
++import type { DidString, HandleString } from '@atproto/syntax'
+ import {
+   AuthRequiredError,
+   InvalidRequestError,
+@@ -69,7 +69,7 @@ export default function (server: Server, ctx: AppContext) {
+         kemPublished,
+         deactivated,
+       } = ctx.entrywayClient
+-        ? await validateInputsForEntrywayPds(ctx, input.body)
++        ? await validateInputsForEntrywayPds(ctx, input.body, auth)
+         : await validateInputsForLocalPds(ctx, input.body, requester)
+ 
+       await ctx.actorStore.create(did, signingKey, kemKey)
+@@ -178,14 +178,16 @@ export default function (server: Server, ctx: AppContext) {
+ const validateInputsForEntrywayPds = async (
+   ctx: AppContext,
+   input: com.atproto.server.createAccount.$InputBody,
++  auth: EntrywayServiceOutput | UserServiceAuthOutput | UnauthenticatedOutput,
+ ) => {
+   const handle = baseNormalizeAndValidate(input.handle)
+ 
+   const { did, plcOp } = input
+-  if (!did || !plcOp) {
+-    throw new InvalidRequestError(
+-      'non-entryway pds requires bringing a DID and plcOp',
+-    )
++  if (!did) {
++    throw new InvalidRequestError('entryway pds requires bringing a DID')
++  }
++  if (!plcOp) {
++    return validateInputsForEntrywayMigration(ctx, did, handle, auth)
+   }
+   if (!check.is(plcOp, plc.def.operation)) {
+     throw new InvalidRequestError('invalid plc operation', 'IncompatibleDidDoc')
+@@ -254,6 +256,65 @@ const validateInputsForEntrywayPds = async (
+   }
+ }
+ 
++/**
++ * Migrating an existing account (did:plc or did:web) into a PDS that sits
++ * behind an entryway. The entryway owns the user's credentials and is
++ * responsible for verifying that the user controls the DID (e.g. via a service
++ * auth token minted by their current PDS) before calling this route with its
++ * own service JWT.
++ */
++const validateInputsForEntrywayMigration = async (
++  ctx: AppContext,
++  did: DidString,
++  handle: HandleString,
++  auth: EntrywayServiceOutput | UserServiceAuthOutput | UnauthenticatedOutput,
++) => {
++  if (auth.credentials?.type !== 'entryway_service') {
++    throw new AuthRequiredError(
++      'entryway pds requires a plcOp, or entryway service auth to migrate an existing DID',
++    )
++  }
++
++  // the entryway is authoritative for handles, but the handle must still be
++  // available on this pds.
++  const existing = await ctx.accountManager.getAccount(handle, {
++    includeTakenDown: true,
++    includeDeactivated: true,
++  })
++  if (existing) {
++    throw new InvalidRequestError(
++      `Handle already taken: ${handle}`,
++      'HandleNotAvailable',
++    )
++  }
++
++  // Keys the entryway reserved under the DID are used; otherwise new ones. The
++  // account's KEM key is reported by getRecommendedDidCredentials, and is the
++  // one a later identity operation may name (see submitPlcOperation).
++  const signingKey =
++    (await ctx.actorStore.getReservedSigningKeypair(did)) ??
++    (await Secp256k1Keypair.create({ exportable: true }))
++  const kemKey =
++    (await ctx.actorStore.getReservedKemKeypair(did)) ??
++    (await P256Keypair.create({ exportable: true }))
++
++  return {
++    did,
++    handle,
++    email: undefined,
++    password: undefined,
++    inviteCode: undefined,
++    signingKey,
++    kemKey,
++    plcOp: null,
++    // The DID document is not ours to change yet. The move names the key
++    // before activation; the PDS records it as published only when the
++    // entryway calls internal.pds.completeSpacesMigration.
++    kemPublished: false,
++    deactivated: true,
++  }
++}
++
+ const validateInputsForLocalPds = async (
+   ctx: AppContext,
+   input: com.atproto.server.createAccount.$InputBody,
+diff --git a/packages/pds/tests/entryway-migration.test.ts b/packages/pds/tests/entryway-migration.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..8be5257c36164f8c7f2b68296860be4cb35d4a52
+--- /dev/null
++++ b/packages/pds/tests/entryway-migration.test.ts
+@@ -0,0 +1,490 @@
++import { jest } from '@jest/globals'
++import getPort from 'get-port'
++import { AtpAgent } from '@atproto/api'
++import { P256Keypair, Secp256k1Keypair } from '@atproto/crypto'
++import {
++  SeedClient,
++  TestPds,
++  TestPlc,
++  mockNetworkUtilities,
++  mockResolvers,
++} from '@atproto/dev-env'
++import type { DidDocument } from '@atproto/identity'
++import type { DidString } from '@atproto/syntax'
++import {
++  createServiceAuthHeaders,
++  createServiceJwt,
++} from '@atproto/xrpc-server'
++import { com } from '../src/lexicons/index.js'
++import { MockEntryway } from './entryway-mock.js'
++
++const ENTRYWAY_DID = 'did:web:entryway.test'
++const PDS_DID = 'did:example:pds'
++
++describe('entryway account migration', () => {
++  let plc: TestPlc
++  let pds: TestPds
++  let oldPds: TestPds
++  let entryway: MockEntryway
++  let pdsAgent: AtpAgent
++  let entrywayAgent: AtpAgent
++  let jwtSigningKey: Secp256k1Keypair
++
++  beforeAll(async () => {
++    jwtSigningKey = await Secp256k1Keypair.create({ exportable: true })
++    const plcRotationKey = await Secp256k1Keypair.create({ exportable: true })
++    const entrywayPort = await getPort()
++    plc = await TestPlc.create({})
++    pds = await TestPds.create({
++      entrywayUrl: `http://localhost:${entrywayPort}`,
++      entrywayDid: ENTRYWAY_DID,
++      entrywayJwtVerifyKeyK256PublicKeyHex: jwtSigningKey.publicKeyStr('hex'),
++      entrywayPlcRotationKey: plcRotationKey.did(),
++      adminPassword: 'admin-pass',
++      serviceHandleDomains: ['.test'],
++      bskyAppViewUrl: undefined,
++      bskyAppViewDid: undefined,
++      didPlcUrl: plc.url,
++      serviceDid: PDS_DID,
++      inviteRequired: false,
++    })
++    oldPds = await TestPds.create({
++      didPlcUrl: plc.url,
++      inviteRequired: false,
++    })
++    entryway = await MockEntryway.create({
++      port: entrywayPort,
++      serviceDid: ENTRYWAY_DID,
++      plcUrl: plc.url,
++      pdsUrl: pds.url,
++      pdsDid: PDS_DID,
++      adminPassword: 'admin-pass',
++      jwtSigningKey,
++      plcRotationKey,
++    })
++    mockNetworkUtilities(oldPds)
++    mockResolvers(pds.ctx.idResolver, pds, entryway.url)
++    mockResolvers(entryway.idResolver, pds, entryway.url)
++    pdsAgent = pds.getAgent()
++    entrywayAgent = new AtpAgent({ service: entryway.url })
++  })
++
++  afterAll(async () => {
++    await oldPds?.close()
++    await entryway?.destroy()
++    await pds?.close()
++    await plc?.close()
++  })
++
++  const createOldAccount = async (name: string) => {
++    const agent = oldPds.getAgent()
++    const res = await agent.createAccount({
++      email: `${name}@test.com`,
++      handle: `${name}.test`,
++      password: `${name}-pass`,
++    })
++    return { agent, did: res.data.did as DidString }
++  }
++
++  it('migrates a did:plc account in via the entryway', async () => {
++    const { agent: oldAgent, did } = await createOldAccount('alice')
++    for (let i = 0; i < 3; i++) {
++      await oldAgent.com.atproto.repo.createRecord({
++        repo: did,
++        collection: 'app.bsky.feed.post',
++        record: {
++          $type: 'app.bsky.feed.post',
++          text: `post ${i}`,
++          createdAt: new Date().toISOString(),
++        },
++      })
++    }
++
++    const serviceAuth = await oldAgent.com.atproto.server.getServiceAuth({
++      aud: ENTRYWAY_DID,
++      lxm: com.atproto.server.createAccount.$lxm,
++    })
++
++    const created = await entrywayAgent.com.atproto.server.createAccount(
++      {
++        did,
++        handle: 'alice.test',
++        email: 'alice@test.com',
++        password: 'alice-pass',
++      },
++      {
++        encoding: 'application/json',
++        headers: { authorization: `Bearer ${serviceAuth.data.token}` },
++      },
++    )
++    expect(created.data.did).toEqual(did)
++    const headers = SeedClient.getHeaders(created.data.accessJwt)
++
++    const account = await pds.ctx.accountManager.getAccount(did, {
++      includeDeactivated: true,
++    })
++    expect(account?.handle).toEqual('alice.test')
++    expect(account?.deactivatedAt).toBeTruthy()
++    expect(entryway.getAccount(did)?.email).toEqual('alice@test.com')
++
++    const status1 = await pdsAgent.com.atproto.server.checkAccountStatus(
++      undefined,
++      { headers },
++    )
++    expect(status1.data).toMatchObject({ activated: false, validDid: false })
++
++    const repo = await oldAgent.com.atproto.sync.getRepo({ did })
++    await pdsAgent.com.atproto.repo.importRepo(repo.data, {
++      encoding: 'application/vnd.ipld.car',
++      headers,
++    })
++
++    const creds =
++      await pdsAgent.com.atproto.identity.getRecommendedDidCredentials(
++        undefined,
++        { headers },
++      )
++    expect(creds.data.rotationKeys).toContain(entryway.plcRotationKey.did())
++    // The KEM key the entryway reserved for the account is the one reported
++    const reservedKemKey = entryway.getReservedKemKey(did)
++    expect(reservedKemKey).toBeDefined()
++    expect(creds.data.verificationMethods).toMatchObject({
++      atproto_kem: reservedKemKey,
++    })
++
++    await oldAgent.com.atproto.identity.requestPlcOperationSignature()
++    const { token } = await oldPds.ctx.accountManager.db.db
++      .selectFrom('email_token')
++      .select('token')
++      .where('did', '=', did)
++      .where('purpose', '=', 'plc_operation')
++      .executeTakeFirstOrThrow()
++    const signed = await oldAgent.com.atproto.identity.signPlcOperation({
++      token,
++      ...creds.data,
++    })
++    await pdsAgent.com.atproto.identity.submitPlcOperation(
++      { operation: signed.data.operation },
++      { encoding: 'application/json', headers },
++    )
++
++    await pdsAgent.com.atproto.server.activateAccount(undefined, { headers })
++
++    const status2 = await pdsAgent.com.atproto.server.checkAccountStatus(
++      undefined,
++      { headers },
++    )
++    expect(status2.data).toMatchObject({
++      activated: true,
++      validDid: true,
++      indexedRecords: 3,
++    })
++  })
++
++  it('only accepts a move naming the KEM key the account holds', async () => {
++    const { agent: oldAgent, did } = await createOldAccount('carol')
++    const serviceAuth = await oldAgent.com.atproto.server.getServiceAuth({
++      aud: ENTRYWAY_DID,
++      lxm: com.atproto.server.createAccount.$lxm,
++    })
++    const created = await entrywayAgent.com.atproto.server.createAccount(
++      {
++        did,
++        handle: 'carol.test',
++        email: 'carol@test.com',
++        password: 'carol-pass',
++      },
++      {
++        encoding: 'application/json',
++        headers: { authorization: `Bearer ${serviceAuth.data.token}` },
++      },
++    )
++    const headers = SeedClient.getHeaders(created.data.accessJwt)
++    const creds =
++      await pdsAgent.com.atproto.identity.getRecommendedDidCredentials(
++        undefined,
++        { headers },
++      )
++    const kemKey = entryway.getReservedKemKey(did)
++    expect(creds.data.verificationMethods).toMatchObject({
++      atproto_kem: kemKey,
++    })
++
++    const signMove = async (verificationMethods: Record<string, string>) => {
++      await oldAgent.com.atproto.identity.requestPlcOperationSignature()
++      const { token } = await oldPds.ctx.accountManager.db.db
++        .selectFrom('email_token')
++        .select('token')
++        .where('did', '=', did)
++        .where('purpose', '=', 'plc_operation')
++        .executeTakeFirstOrThrow()
++      const signed = await oldAgent.com.atproto.identity.signPlcOperation({
++        token,
++        ...creds.data,
++        verificationMethods,
++      })
++      return signed.data.operation
++    }
++    const submit = (operation: unknown) =>
++      pdsAgent.com.atproto.identity.submitPlcOperation(
++        { operation },
++        { encoding: 'application/json', headers },
++      )
++    const heldVerificationMethods = creds.data.verificationMethods as Record<
++      string,
++      string
++    >
++
++    // a KEM key the PDS does not hold
++    const otherKemKey = (await P256Keypair.create()).did()
++    await expect(
++      submit(
++        await signMove({
++          ...heldVerificationMethods,
++          atproto_kem: otherKemKey,
++        }),
++      ),
++    ).rejects.toMatchObject({ error: 'IncorrectKemKey' })
++
++    // the key the PDS holds
++    await submit(await signMove(heldVerificationMethods))
++    const doc = await pds.ctx.plcClient.getDocumentData(did)
++    expect(doc.verificationMethods.atproto_kem).toEqual(kemKey)
++  })
++
++  it('creates a new KEM key when the entryway reserved none', async () => {
++    entryway.includeKemKey = false
++    try {
++      const { agent: oldAgent, did } = await createOldAccount('dave')
++      expect(entryway.getReservedKemKey(did)).toBeUndefined()
++      const serviceAuth = await oldAgent.com.atproto.server.getServiceAuth({
++        aud: ENTRYWAY_DID,
++        lxm: com.atproto.server.createAccount.$lxm,
++      })
++      const created = await entrywayAgent.com.atproto.server.createAccount(
++        {
++          did,
++          handle: 'dave.test',
++          email: 'dave@test.com',
++          password: 'dave-pass',
++        },
++        {
++          encoding: 'application/json',
++          headers: { authorization: `Bearer ${serviceAuth.data.token}` },
++        },
++      )
++      const headers = SeedClient.getHeaders(created.data.accessJwt)
++      const creds =
++        await pdsAgent.com.atproto.identity.getRecommendedDidCredentials(
++          undefined,
++          { headers },
++        )
++      const heldVerificationMethods = creds.data.verificationMethods as Record<
++        string,
++        string
++      >
++      const heldKemKey = heldVerificationMethods.atproto_kem
++      expect(heldKemKey).toMatch(/^did:key:/)
++
++      const signMove = async (kemKey: string) => {
++        await oldAgent.com.atproto.identity.requestPlcOperationSignature()
++        const { token } = await oldPds.ctx.accountManager.db.db
++          .selectFrom('email_token')
++          .select('token')
++          .where('did', '=', did)
++          .where('purpose', '=', 'plc_operation')
++          .executeTakeFirstOrThrow()
++        const signed = await oldAgent.com.atproto.identity.signPlcOperation({
++          token,
++          ...creds.data,
++          verificationMethods: {
++            ...heldVerificationMethods,
++            atproto_kem: kemKey,
++          },
++        })
++        return signed.data.operation
++      }
++      const submit = (operation: unknown) =>
++        pdsAgent.com.atproto.identity.submitPlcOperation(
++          { operation },
++          { encoding: 'application/json', headers },
++        )
++
++      await expect(
++        submit(await signMove((await P256Keypair.create()).did())),
++      ).rejects.toMatchObject({ error: 'IncorrectKemKey' })
++
++      await submit(await signMove(heldKemKey))
++      const doc = await pds.ctx.plcClient.getDocumentData(did)
++      expect(doc.verificationMethods.atproto_kem).toEqual(heldKemKey)
++    } finally {
++      entryway.includeKemKey = true
++    }
++  })
++
++  it('migrates a did:web account in via the entryway', async () => {
++    const webKey = await Secp256k1Keypair.create()
++    const webDid = 'did:web:alice.example.com'
++    const webDoc: DidDocument = {
++      id: webDid,
++      alsoKnownAs: ['at://alice.example.com'],
++      verificationMethod: [
++        {
++          id: '#atproto',
++          type: 'Multikey',
++          controller: webDid,
++          publicKeyMultibase: webKey.did().slice('did:key:'.length),
++        },
++      ],
++      service: [
++        {
++          id: '#atproto_pds',
++          type: 'AtprotoPersonalDataServer',
++          serviceEndpoint: 'https://old.example.com',
++        },
++      ],
++    }
++    const resolveWeb = async (did: string) => (did === webDid ? webDoc : null)
++    using pdsWebSpy = jest
++      .spyOn(pds.ctx.idResolver.did.methods.get('web')!, 'resolveNoCheck')
++      .mockImplementation(resolveWeb)
++    using entrywayWebSpy = jest
++      .spyOn(entryway.idResolver.did.methods.get('web')!, 'resolveNoCheck')
++      .mockImplementation(resolveWeb)
++
++    const serviceJwt = await createServiceJwt({
++      iss: webDid,
++      aud: ENTRYWAY_DID,
++      lxm: com.atproto.server.createAccount.$lxm,
++      keypair: webKey,
++    })
++
++    const created = await entrywayAgent.com.atproto.server.createAccount(
++      {
++        did: webDid,
++        handle: 'alice.example.com',
++        email: 'alice-web@test.com',
++        password: 'alice-web-pass',
++      },
++      {
++        encoding: 'application/json',
++        headers: { authorization: `Bearer ${serviceJwt}` },
++      },
++    )
++    const headers = SeedClient.getHeaders(created.data.accessJwt)
++
++    const account = await pds.ctx.accountManager.getAccount(webDid, {
++      includeDeactivated: true,
++    })
++    expect(account?.deactivatedAt).toBeTruthy()
++
++    // Cannot activate while the did doc still points at the old host
++    await expect(
++      pdsAgent.com.atproto.server.activateAccount(undefined, { headers }),
++    ).rejects.toThrow()
++    const status1 = await pdsAgent.com.atproto.server.checkAccountStatus(
++      undefined,
++      { headers },
++    )
++    expect(status1.data).toMatchObject({ activated: false, validDid: false })
++
++    const creds =
++      await pdsAgent.com.atproto.identity.getRecommendedDidCredentials(
++        undefined,
++        { headers },
++      )
++    expect(creds.data.rotationKeys).toBeUndefined()
++    const newSigningKey = (
++      creds.data.verificationMethods as { atproto: string }
++    ).atproto
++
++    // The user updates their did:web document themselves
++    webDoc.verificationMethod![0].publicKeyMultibase = newSigningKey.slice(
++      'did:key:'.length,
++    )
++    webDoc.service![0].serviceEndpoint = pds.ctx.cfg.service.publicUrl
++
++    await pdsAgent.com.atproto.server.activateAccount(undefined, { headers })
++
++    const status2 = await pdsAgent.com.atproto.server.checkAccountStatus(
++      undefined,
++      { headers },
++    )
++    expect(status2.data).toMatchObject({ activated: true, validDid: true })
++    expect(pdsWebSpy).toHaveBeenCalled()
++    expect(entrywayWebSpy).toHaveBeenCalled()
++  })
++
++  describe('direct calls to the pds', () => {
++    let bob: DidString
++    let bobServiceJwt: string
++
++    const entrywayHeaders = async () => {
++      const { headers } = await createServiceAuthHeaders({
++        iss: ENTRYWAY_DID,
++        aud: PDS_DID,
++        lxm: com.atproto.server.createAccount.$lxm,
++        keypair: jwtSigningKey,
++      })
++      return headers
++    }
++
++    beforeAll(async () => {
++      const { did } = await createOldAccount('bob')
++      bob = did
++      // addressed to the pds, so that it is rejected for its issuer rather
++      // than its audience
++      bobServiceJwt = await createServiceJwt({
++        iss: bob,
++        aud: PDS_DID,
++        lxm: com.atproto.server.createAccount.$lxm,
++        keypair: await oldPds.ctx.actorStore.keypair(bob),
++      })
++    })
++
++    it('rejects a migration authenticated only by the user', async () => {
++      await expect(
++        pdsAgent.com.atproto.server.createAccount(
++          { did: bob, handle: 'bob.test' },
++          {
++            encoding: 'application/json',
++            headers: { authorization: `Bearer ${bobServiceJwt}` },
++          },
++        ),
++      ).rejects.toMatchObject({ status: 401, error: 'UntrustedIss' })
++    })
++
++    it('rejects a migration authenticated by the admin password', async () => {
++      await expect(
++        pdsAgent.com.atproto.server.createAccount(
++          { did: bob, handle: 'bob.test' },
++          { encoding: 'application/json', headers: pds.adminAuthHeaders() },
++        ),
++      ).rejects.toMatchObject({ status: 401 })
++    })
++
++    it('rejects an unauthenticated migration', async () => {
++      await expect(
++        pdsAgent.com.atproto.server.createAccount({
++          did: bob,
++          handle: 'bob.test',
++        }),
++      ).rejects.toThrow('entryway service auth')
++    })
++
++    it('rejects account creation without a did', async () => {
++      await expect(
++        pdsAgent.com.atproto.server.createAccount({ handle: 'bob.test' }),
++      ).rejects.toThrow('entryway pds requires bringing a DID')
++    })
++
++    it('rejects a migration to a taken handle', async () => {
++      await expect(
++        pdsAgent.com.atproto.server.createAccount(
++          { did: bob, handle: 'alice.test' },
++          { encoding: 'application/json', headers: await entrywayHeaders() },
++        ),
++      ).rejects.toMatchObject({ error: 'HandleNotAvailable' })
++    })
++  })
++})
+diff --git a/packages/pds/tests/entryway-mock.ts b/packages/pds/tests/entryway-mock.ts
+index 1cff5f68917ca8c10d13b066b98d59095e0ad3fe..439ba4f703bbf91fc4e96d7acd988822dfb80e22 100644
+--- a/packages/pds/tests/entryway-mock.ts
++++ b/packages/pds/tests/entryway-mock.ts
+@@ -14,6 +14,7 @@ import type { DidString, HandleString } from '@atproto/syntax'
+ import {
+   AuthRequiredError,
+   createServer,
++  createServiceJwt,
+   parseReqNsid,
+   verifyJwt as verifyServiceJwt,
+ } from '@atproto/xrpc-server'
+@@ -60,6 +61,7 @@ export class MockEntryway {
+   protected server: http.Server
+   protected terminator: HttpTerminator
+   protected accounts = new Map<string, Account>()
++  protected reservedKemKeys = new Map<string, string>()
+   protected plcClient: plcLib.Client
+   protected pdsClient: Client
+   protected adminPassword: string
+@@ -193,6 +195,18 @@ export class MockEntryway {
+       }
+     }
+ 
++    // Auth: service auth when a bearer token is present, unauthenticated otherwise
++    const serviceAuthOptional = async ({
++      req,
++    }: {
++      req: http.IncomingMessage
++    }): Promise<ServiceAuthResult | { credentials: null }> => {
++      if (!bearerTokenFromReq(req)) {
++        return { credentials: null }
++      }
++      return serviceAuth({ req })
++    }
++
+     // Auth: accept either access token or service auth
+     const accessOrServiceAuth = async ({
+       req,
+@@ -208,50 +222,90 @@ export class MockEntryway {
+     }
+ 
+     const settings = { includeKemKey: true }
++    const reservedKemKeys = new Map<string, string>()
+     const server = createServer()
+ 
+     server.add(com.atproto.server.createAccount, {
+-      handler: async ({ input }) => {
++      auth: serviceAuthOptional,
++      handler: async ({ input, auth }) => {
+         const { email, handle } = input.body
+ 
+-        // Reserve a signing key on the PDS
+-        const {
+-          data: { signingKey },
+-        } = await pdsAgent.com.atproto.server.reserveSigningKey({})
+-
+-        // Create PLC operation, publishing a KEM key reserved on the PDS
+-        const plcCreate = settings.includeKemKey
+-          ? await plcLib.createOp({
+-              signingKey,
+-              kemKey: (
+-                await pdsClient.call(com.atproto.server.reserveKemKey, {})
+-              ).kemKey,
+-              rotationKeys: [opts.plcRotationKey.did()],
+-              handle,
+-              pds: opts.pdsUrl,
+-              signer: opts.plcRotationKey,
+-            })
+-          : await plcLib.createOp({
+-              signingKey,
+-              rotationKeys: [opts.plcRotationKey.did()],
+-              handle,
+-              pds: opts.pdsUrl,
+-              signer: opts.plcRotationKey,
+-            })
+-
+-        // Create account on PDS (no auth needed — userServiceAuthOptional)
+-        await pdsAgent.com.atproto.server.createAccount({
+-          did: plcCreate.did,
+-          handle,
+-          plcOp: plcCreate.op,
+-        })
++        let did: DidString
++        if (input.body.did) {
++          // Migrating an existing account in: the user proves control of the
++          // DID with a service auth token minted by their current PDS. The
++          // entryway then asks the PDS to create the (deactivated) account,
++          // authenticating with its own service JWT.
++          //
++          // -> entryway(server.createAccount) [verify user service auth]
++          // -> pds(server.createAccount)      [entryway service auth, create deactivated]
++          if (
++            auth.credentials?.type !== 'service' ||
++            auth.credentials.did !== input.body.did
++          ) {
++            throw new AuthRequiredError(
++              `Missing auth to create account with did: ${input.body.did}`,
++            )
++          }
++          did = input.body.did
++          // Reserve the KEM key the account will hold, to name it in the move
++          if (settings.includeKemKey) {
++            const { kemKey } = await pdsClient.call(
++              com.atproto.server.reserveKemKey,
++              { did },
++            )
++            reservedKemKeys.set(did, kemKey)
++          }
++          const serviceJwt = await createServiceJwt({
++            iss: opts.serviceDid,
++            aud: opts.pdsDid,
++            lxm: com.atproto.server.createAccount.$lxm,
++            keypair: opts.jwtSigningKey,
++          })
++          await pdsAgent.com.atproto.server.createAccount(
++            { did, handle },
++            {
++              encoding: 'application/json',
++              headers: { authorization: `Bearer ${serviceJwt}` },
++            },
++          )
++        } else {
++          // Reserve a signing key on the PDS
++          const {
++            data: { signingKey },
++          } = await pdsAgent.com.atproto.server.reserveSigningKey({})
++
++          // Create PLC operation, publishing a KEM key reserved on the PDS
++          const plcCreate = settings.includeKemKey
++            ? await plcLib.createOp({
++                signingKey,
++                kemKey: (
++                  await pdsClient.call(com.atproto.server.reserveKemKey, {})
++                ).kemKey,
++                rotationKeys: [opts.plcRotationKey.did()],
++                handle,
++                pds: opts.pdsUrl,
++                signer: opts.plcRotationKey,
++              })
++            : await plcLib.createOp({
++                signingKey,
++                rotationKeys: [opts.plcRotationKey.did()],
++                handle,
++                pds: opts.pdsUrl,
++                signer: opts.plcRotationKey,
++              })
++
++          // Create account on PDS (no auth needed — userServiceAuthOptional)
++          await pdsAgent.com.atproto.server.createAccount({
++            did: plcCreate.did,
++            handle,
++            plcOp: plcCreate.op,
++          })
++          did = plcCreate.did as DidString
++        }
+ 
+         // Store account in memory
+-        accounts.set(plcCreate.did, {
+-          did: plcCreate.did as DidString,
+-          handle,
+-          email,
+-        })
++        accounts.set(did, { did, handle, email })
+ 
+         // Sign access + refresh JWTs
+         const now = Math.floor(Date.now() / 1000)
+@@ -259,7 +313,7 @@ export class MockEntryway {
+           scope: 'com.atproto.access',
+         })
+           .setProtectedHeader({ alg: 'ES256K', typ: 'at+jwt' })
+-          .setSubject(plcCreate.did)
++          .setSubject(did)
+           .setAudience(opts.pdsDid)
+           .setIssuedAt(now)
+           .setExpirationTime(now + 60 * 60)
+@@ -270,7 +324,7 @@ export class MockEntryway {
+           scope: 'com.atproto.refresh',
+         })
+           .setProtectedHeader({ alg: 'ES256K', typ: 'at+jwt' })
+-          .setSubject(plcCreate.did)
++          .setSubject(did)
+           .setAudience(opts.pdsDid)
+           .setIssuedAt(now)
+           .setExpirationTime(now + 90 * 24 * 60 * 60)
+@@ -280,7 +334,7 @@ export class MockEntryway {
+         return {
+           encoding: 'application/json' as const,
+           body: {
+-            did: plcCreate.did as DidString,
++            did,
+             handle,
+             accessJwt,
+             refreshJwt,
+@@ -289,6 +343,27 @@ export class MockEntryway {
+       },
+     })
+ 
++    server.add(com.atproto.server.activateAccount, {
++      auth: accessAuth,
++      handler: async ({ auth }) => {
++        // -> pds(server.activateAccount)      [proxied here]
++        // -> entryway(server.activateAccount)
++        // -> pds(admin.updateSubjectStatus)   [validate did doc, activate]
++        await pdsAgent.com.atproto.admin.updateSubjectStatus(
++          {
++            subject: com.atproto.admin.defs.repoRef.$build({
++              did: auth.credentials.did as DidString,
++            }),
++            deactivated: { applied: false },
++          },
++          {
++            encoding: 'application/json',
++            headers: adminHeaders(opts.adminPassword),
++          },
++        )
++      },
++    })
++
+     server.add(com.atproto.server.getSession, {
+       auth: accessOrServiceAuth,
+       handler: async ({ auth }) => {
+@@ -361,6 +436,7 @@ export class MockEntryway {
+       settings,
+     )
+     instance.accounts = accounts
++    instance.reservedKemKeys = reservedKemKeys
+ 
+     return instance
+   }
+@@ -396,6 +472,11 @@ export class MockEntryway {
+     return kemKey
+   }
+ 
++  /** The KEM key reserved on the PDS for an account migrated in. */
++  getReservedKemKey(did: string): string | undefined {
++    return this.reservedKemKeys.get(did)
++  }
++
+   getAccount(did: string): Account | undefined {
+     return this.accounts.get(did)
+   }

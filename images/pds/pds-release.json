@@ -1,0 +1,9 @@
+{
+  "aiabRevision": "79ece7b6a381195cc9d9db51befae1d98f497531",
+  "aiabVersion": "v0.8",
+  "image": "ghcr.io/bluesky-social/pds:0.4.600@sha256:56a265473c54e76aa69902f73a6ec6eb44d90b49a40526a725bcf69ec3e22f93",
+  "atprotoPdsVersion": "0.6.0",
+  "imageEnv": {
+    "PDS_SPACES_MIGRATION_JITTER_WINDOW_MS": "0"
+  }
+}
